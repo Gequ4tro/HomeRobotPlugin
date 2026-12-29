@@ -75,6 +75,7 @@ class ListenerService : Service(), RecognitionListener {
         val heard = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.lowercase() ?: ""
+        android.widget.Toast.makeText(this, "Ouvi: $heard", android.widget.Toast.LENGTH_SHORT).show()
         val match = wake.find(heard)
         val now = SystemClock.elapsedRealtime()
         val command = when {
@@ -103,6 +104,7 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     override fun onError(error: Int) {
+        android.widget.Toast.makeText(this, "Erro de voz: $error", android.widget.Toast.LENGTH_SHORT).show()
         recognizer?.cancel()
         restart(1000)
     }
