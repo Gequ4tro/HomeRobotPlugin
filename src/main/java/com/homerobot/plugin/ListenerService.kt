@@ -3,6 +3,8 @@ package com.homerobot.plugin
 import android.app.*
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.os.*
 import android.speech.*
 import android.speech.tts.TextToSpeech
@@ -74,7 +76,6 @@ class ListenerService : Service(), RecognitionListener {
         val heard = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.lowercase() ?: ""
-        android.widget.Toast.makeText(this, "Ouvi: $heard", android.widget.Toast.LENGTH_SHORT).show()
         val match = wake.find(heard)
         val now = SystemClock.elapsedRealtime()
         val command = when {
@@ -90,10 +91,30 @@ class ListenerService : Service(), RecognitionListener {
         val br = Locale("pt", "BR")
         return when {
             command.isEmpty() -> "Estou ouvindo."
+            "lanterna" in command ->
+                flashlight(!("deslig" in command || "apag" in command))
             "hora" in command -> "Agora são " + SimpleDateFormat("HH:mm", br).format(Date())
             "data" in command || "que dia" in command ->
                 "Hoje é " + SimpleDateFormat("d 'de' MMMM", br).format(Date())
             else -> "Ainda não sei fazer isso."
+        }
+    }
+
+    private fun flashlight(on: Boolean): String {
+        return try {
+            val camera = getSystemService(CameraManager::class.java)
+            val id = camera.cameraIdList.firstOrNull {
+                camera.getCameraCharacteristics(it)
+                    .get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (id == null) {
+                "Este aparelho não tem lanterna."
+            } else {
+                camera.setTorchMode(id, on)
+                if (on) "Lanterna ligada." else "Lanterna desligada."
+            }
+        } catch (e: Exception) {
+            "Não consegui usar a lanterna."
         }
     }
 
@@ -103,7 +124,6 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     override fun onError(error: Int) {
-        android.widget.Toast.makeText(this, "Erro de voz: $error", android.widget.Toast.LENGTH_SHORT).show()
         recognizer?.cancel()
         restart(1000)
     }
@@ -116,7 +136,7 @@ class ListenerService : Service(), RecognitionListener {
         super.onDestroy()
     }
 
-    override fun onReadyForSpeech(params: Bundle?) { android.widget.Toast.makeText(this, "Fale agora", android.widget.Toast.LENGTH_SHORT).show() }
+    override fun onReadyForSpeech(params: Bundle?) {}
     override fun onBeginningOfSpeech() {}
     override fun onRmsChanged(rmsdB: Float) {}
     override fun onBufferReceived(buffer: ByteArray?) {}
