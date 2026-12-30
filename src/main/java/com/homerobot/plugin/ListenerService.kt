@@ -5,12 +5,19 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
+import android.media.ToneGenerator
+import android.net.Uri
 import android.os.*
+import android.provider.Settings
 import android.speech.*
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
+import org.json.JSONObject
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -24,9 +31,18 @@ class ListenerService : Service(), RecognitionListener {
     private var awakeUntil = 0L
     private var offlineOnly = false
     private var lastText = ""
-    private val wake = Regex("(home|rome|hom|roma) ?(robot|robô|robo|roubo)")
+    private val wakePhrase = Regex("ligar (o )?(robô|robo|robot|roubo) pessoal")
     private val namePrefix = Regex(
         "^.*(?:chamar|chame|chama|chamo|nome é|nome vai ser|nome será|eu sou|pode ser)(?: de| o| a)?(?: |$)")
+    private val question = Regex(
+        "^(?:quem (?:é|foi|era)|o que (?:é|foi|são|significa)|onde fica|me fale sobre|fale sobre|você sabe o que é)(?: o| a| os| as| um| uma)? ")
+    private val unknown = listOf(
+        "Essa eu não sei.",
+        "Ainda não aprendi isso.",
+        "Boa pergunta. Não faço ideia.",
+        "Não encontrei essa resposta.",
+        "Isso eu fico devendo.",
+        "Não sei dizer.")
     private val prefs by lazy { getSharedPreferences("names", MODE_PRIVATE) }
     private val voicePrefs by lazy { getSharedPreferences("voice", MODE_PRIVATE) }
     private val listen = Runnable {
@@ -87,16 +103,20 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     private fun greet() {
-        val robot = prefs.getString("robot", null)
-        val owner = prefs.getString("owner", null)
         when {
-            robot == null -> speak("Olá, eu sou o seu robô pessoal. " +
-                "Primeiramente, como gostaria de me chamar?")
-            owner == null -> speak("E como devo chamar você?")
-            else -> {
-                awakeUntil = SystemClock.elapsedRealtime() + 10000
-                speak("Olá, $owner. Em que posso ajudar?")
+            prefs.getString("robot", null) == null -> speak(
+                "Olá, eu sou o seu robô pessoal. Primeiramente, como gostaria de me chamar?")
+            prefs.getString("owner", null) == null -> speak("E como devo chamar você?")
+            !Settings.canDrawOverlays(this) -> {
+                speak("Ative a permissão para eu aparecer quando você chamar.")
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:$packageName"))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                } catch (e: Exception) {
+                }
             }
+            else -> restart(0)
         }
     }
 
@@ -116,6 +136,22 @@ class ListenerService : Service(), RecognitionListener {
         }
     }
 
+    // abre a tela azul do robô
+    private fun showRobot() {
+        try {
+            File(filesDir, "wake").writeText("1")
+            val app = packageManager.getLaunchIntentForPackage(packageName) ?: return
+            startActivity(app.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun beep() {
+        val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 70)
+        tone.startTone(ToneGenerator.TONE_PROP_BEEP, 150)
+        handler.postDelayed({ tone.release() }, 300)
+    }
+
     private fun restart(delay: Long) {
         handler.removeCallbacks(listen)
         handler.postDelayed(listen, delay)
@@ -126,7 +162,6 @@ class ListenerService : Service(), RecognitionListener {
         restart(300)
     }
 
-    // sem internet, tenta de novo com uma voz do aparelho
     private fun failedSpeaking() {
         handler.post {
             if (offlineOnly) {
@@ -143,30 +178,33 @@ class ListenerService : Service(), RecognitionListener {
         val heard = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.lowercase() ?: ""
+        if (heard.isBlank()) return restart(300)
         val robot = prefs.getString("robot", null)
-        val owner = prefs.getString("owner", null)
+        if (robot == null || prefs.getString("owner", null) == null) return saveName(heard)
 
-        if (robot == null || owner == null) {
-            if (heard.isBlank()) return restart(300)
-            return saveName(heard)
-        }
-
-        val byName = Regex("(?<!\\p{L})" + Regex.escape(robot.lowercase()) + "(?!\\p{L})")
-        val match = byName.find(heard) ?: wake.find(heard)
         val now = SystemClock.elapsedRealtime()
+        val byName = Regex("(?<!\\p{L})" + Regex.escape(robot.lowercase()) + "(?!\\p{L})")
+        val phrase = wakePhrase.find(heard)
+        val match = phrase ?: byName.find(heard)
+        if (phrase != null) showRobot()
         val command = when {
-            match != null -> heard.substring(match.range.last + 1).trim()
+            match != null -> heard.removeRange(match.range).trim(' ', ',', '.')
             now < awakeUntil -> heard
             else -> return restart(300)
         }
-        awakeUntil = if (command.isEmpty()) now + 8000 else 0L
+        if (command.isEmpty()) {
+            awakeUntil = now + 8000
+            beep()
+            return restart(500)
+        }
+        awakeUntil = 0L
         speak(answer(command))
     }
 
+    // resposta vazia significa fazer em silêncio
     private fun answer(command: String): String {
         val br = Locale("pt", "BR")
         return when {
-            command.isEmpty() -> "Estou ouvindo."
             "mudar nome" in command || "trocar nome" in command ||
                 "mudar os nomes" in command || "trocar os nomes" in command -> {
                 prefs.edit().clear().apply()
@@ -174,20 +212,46 @@ class ListenerService : Service(), RecognitionListener {
             }
             "vozes" in command -> "Tenho as vozes Home, Lix, Luffy e Ony."
             "voz" in command -> changeVoice(command)
-            "seu nome" in command ->
-                "Meu nome é " + prefs.getString("robot", "") + "."
-            "meu nome" in command ->
-                "Você é " + prefs.getString("owner", "") + "."
+            "seu nome" in command -> "Meu nome é " + prefs.getString("robot", "") + "."
+            "meu nome" in command -> "Você é " + prefs.getString("owner", "") + "."
+            "está fazendo" in command -> "Estou esperando um pedido."
             "lanterna" in command ->
                 flashlight(!("deslig" in command || "apag" in command))
-            "hora" in command -> "Agora são " + SimpleDateFormat("HH:mm", br).format(Date())
-            "data" in command || "que dia" in command ->
+            "que horas" in command -> "Agora são " + SimpleDateFormat("HH:mm", br).format(Date())
+            "que dia" in command || "qual a data" in command ->
                 "Hoje é " + SimpleDateFormat("d 'de' MMMM", br).format(Date())
-            else -> "Ainda não sei fazer isso."
+            question.containsMatchIn(command) -> {
+                search(command.replace(question, ""))
+                ""
+            }
+            else -> unknown.random()
         }
     }
 
-    // lê a voz escolhida nas Configurações do app
+    private fun search(topic: String) {
+        speaking = true
+        Thread {
+            val text = try {
+                val url = URL("https://pt.wikipedia.org/w/api.php?action=query&format=json" +
+                    "&generator=search&gsrlimit=1&prop=extracts&exintro=1&explaintext=1" +
+                    "&exsentences=2&gsrsearch=" + Uri.encode(topic))
+                val connection = url.openConnection() as HttpURLConnection
+                connection.connectTimeout = 5000
+                connection.readTimeout = 5000
+                connection.setRequestProperty("User-Agent", "HomeRobot/1.0")
+                val body = connection.inputStream.bufferedReader().use { it.readText() }
+                val pages = JSONObject(body).getJSONObject("query").getJSONObject("pages")
+                pages.getJSONObject(pages.keys().next()).getString("extract")
+                    .replace(Regex("\\([^)]*\\)"), "")
+            } catch (e: Exception) {
+                ""
+            }
+            handler.post {
+                if (recognizer != null) speak(text.ifBlank { unknown.random() })
+            }
+        }.start()
+    }
+
     private fun readAppVoice() {
         val file = File(filesDir, "config.cfg")
         if (!file.exists()) return
@@ -199,7 +263,6 @@ class ListenerService : Service(), RecognitionListener {
         }
     }
 
-    // uma voz por pessoa, sem repetir a versão online e a do aparelho
     private fun deviceVoices(): List<Voice> = tts?.voices.orEmpty()
         .filter { it.locale.language == "pt" && it.locale.country == "BR" &&
             "notInstalled" !in it.features &&
@@ -234,7 +297,7 @@ class ListenerService : Service(), RecognitionListener {
             if (voices.isEmpty()) return "Não encontrei outras vozes."
             val next = (currentIndex(voices) + 1) % voices.size
             voicePrefs.edit().putString("voice_" + currentName(), voices[next].name).apply()
-            return "Esta é a opção ${next + 1} de ${voices.size} para a voz ${currentName()}."
+            return "Opção ${next + 1} de ${voices.size}."
         }
         val name = when {
             Regex("home|rome|padrão").containsMatchIn(command) -> "Home"
@@ -258,7 +321,7 @@ class ListenerService : Service(), RecognitionListener {
                 "Este aparelho não tem lanterna."
             } else {
                 camera.setTorchMode(id, on)
-                if (on) "Lanterna ligada." else "Lanterna desligada."
+                ""
             }
         } catch (e: Exception) {
             "Não consegui usar a lanterna."
@@ -266,13 +329,16 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     private fun speak(text: String) {
+        if (text.isEmpty()) {
+            if (!speaking) restart(300)
+            return
+        }
         speaking = true
         lastText = text
         applyVoice()
         handler.removeCallbacks(listen)
         recognizer?.cancel()
-        // sem vírgulas, a voz não faz pausas no meio da frase
-        val spoken = text.replace(",", "")
+        val spoken = text.replace(Regex(",(?= )"), "")
         val status = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "resposta")
         if (status != TextToSpeech.SUCCESS) finishedSpeaking()
     }
