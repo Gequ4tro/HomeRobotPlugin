@@ -126,7 +126,6 @@ class ListenerService : Service(), RecognitionListener {
         restart(300)
     }
 
-    // sem internet, tenta de novo com uma voz do aparelho
     private fun failedSpeaking() {
         handler.post {
             if (offlineOnly) {
@@ -187,7 +186,6 @@ class ListenerService : Service(), RecognitionListener {
         }
     }
 
-    // lê a voz escolhida nas Configurações do app
     private fun readAppVoice() {
         val file = File(filesDir, "config.cfg")
         if (!file.exists()) return
@@ -199,26 +197,44 @@ class ListenerService : Service(), RecognitionListener {
         }
     }
 
+    // uma voz por pessoa, sem repetir a versão online e a do aparelho
+    private fun deviceVoices(): List<Voice> = tts?.voices.orEmpty()
+        .filter { it.locale.language == "pt" && it.locale.country == "BR" &&
+            "notInstalled" !in it.features &&
+            !(offlineOnly && it.isNetworkConnectionRequired) }
+        .sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
+        .distinctBy { it.name.substringBeforeLast("-") }
+        .sortedBy { it.name }
+
+    private fun currentName() = voicePrefs.getString("name", "Home") ?: "Home"
+
+    private fun currentIndex(voices: List<Voice>): Int {
+        val name = currentName()
+        val saved = voicePrefs.getString("voice_$name", null)
+        val found = voices.indexOfFirst { it.name == saved }
+        if (found >= 0) return found
+        val first = listOf("Home", "Lix", "Luffy", "Ony").indexOf(name).coerceAtLeast(0)
+        return first % voices.size
+    }
+
     private fun applyVoice() {
         readAppVoice()
-        val voices = tts?.voices.orEmpty()
-            .filter { it.locale.language == "pt" && it.locale.country == "BR" &&
-                "notInstalled" !in it.features &&
-                !(offlineOnly && it.isNetworkConnectionRequired) }
-            .sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
-        // voz do aparelho, tom e velocidade
-        val (index, pitch, rate) = when (voicePrefs.getString("name", "Home")) {
-            "Lix" -> Triple(1, 0.92f, 0.97f)
-            "Luffy" -> Triple(2, 1.15f, 1.08f)
-            "Ony" -> Triple(3, 1.0f, 1.0f)
-            else -> Triple(0, 1.08f, 0.98f)
-        }
-        if (voices.isNotEmpty()) tts?.voice = voices[index % voices.size]
-        tts?.setPitch(pitch)
-        tts?.setSpeechRate(rate)
+        val voices = deviceVoices()
+        if (voices.isNotEmpty()) tts?.voice = voices[currentIndex(voices)]
+        tts?.setPitch(1.0f)
+        tts?.setSpeechRate(if (currentName() == "Luffy") 1.2f else 1.15f)
     }
 
     private fun changeVoice(command: String): String {
+        // deixa repetir o comando sem chamar o robô de novo
+        awakeUntil = SystemClock.elapsedRealtime() + 15000
+        if ("próxima" in command || "outra" in command) {
+            val voices = deviceVoices()
+            if (voices.isEmpty()) return "Não encontrei outras vozes."
+            val next = (currentIndex(voices) + 1) % voices.size
+            voicePrefs.edit().putString("voice_" + currentName(), voices[next].name).apply()
+            return "Esta é a opção ${next + 1} de ${voices.size} para a voz ${currentName()}."
+        }
         val name = when {
             Regex("home|rome|padrão").containsMatchIn(command) -> "Home"
             Regex("lix|lics|liks|liz").containsMatchIn(command) -> "Lix"
