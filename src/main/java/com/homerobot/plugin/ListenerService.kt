@@ -24,6 +24,7 @@ class ListenerService : Service(), RecognitionListener {
     private val namePrefix = Regex(
         "^.*(?:chamar|chame|chama|chamo|nome é|nome vai ser|nome será|eu sou|pode ser)(?: de| o| a)?(?: |$)")
     private val prefs by lazy { getSharedPreferences("names", MODE_PRIVATE) }
+    private val voicePrefs by lazy { getSharedPreferences("voice", MODE_PRIVATE) }
     private val listen = Runnable {
         if (speaking) return@Runnable
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -68,6 +69,7 @@ class ListenerService : Service(), RecognitionListener {
         tts = TextToSpeech(this) {
             handler.post {
                 tts?.language = Locale("pt", "BR")
+                applyVoice()
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {}
                     override fun onDone(id: String?) = finishedSpeaking()
@@ -129,7 +131,6 @@ class ListenerService : Service(), RecognitionListener {
         val robot = prefs.getString("robot", null)
         val owner = prefs.getString("owner", null)
 
-        // durante a apresentação não precisa chamar o robô
         if (robot == null || owner == null) {
             if (heard.isBlank()) return restart(300)
             return saveName(heard)
@@ -156,6 +157,8 @@ class ListenerService : Service(), RecognitionListener {
                 prefs.edit().clear().apply()
                 "Tudo bem. Como gostaria de me chamar?"
             }
+            "vozes" in command -> "Tenho as vozes Home, Lix, Luffy e Ony."
+            "voz" in command -> changeVoice(command)
             "seu nome" in command ->
                 "Meu nome é " + prefs.getString("robot", "") + "."
             "meu nome" in command ->
@@ -167,6 +170,37 @@ class ListenerService : Service(), RecognitionListener {
                 "Hoje é " + SimpleDateFormat("d 'de' MMMM", br).format(Date())
             else -> "Ainda não sei fazer isso."
         }
+    }
+
+    private fun applyVoice() {
+        val voices = tts?.voices.orEmpty()
+            .filter { it.locale.language == "pt" && it.locale.country == "BR" &&
+                !it.isNetworkConnectionRequired && "notInstalled" !in it.features }
+            .sortedBy { it.name }
+        // voz do aparelho, tom e velocidade
+        val (index, pitch, rate) = when (voicePrefs.getString("name", "Home")) {
+            "Lix" -> Triple(1, 0.75f, 0.95f)
+            "Luffy" -> Triple(2, 1.45f, 1.12f)
+            "Ony" -> Triple(3, 1.0f, 1.0f)
+            else -> Triple(0, 1.25f, 0.92f)
+        }
+        if (voices.isNotEmpty()) tts?.voice = voices[index % voices.size]
+        tts?.setPitch(pitch)
+        tts?.setSpeechRate(rate)
+    }
+
+    private fun changeVoice(command: String): String {
+        // inclui formas parecidas que o microfone pode entender
+        val name = when {
+            Regex("home|rome|padrão").containsMatchIn(command) -> "Home"
+            Regex("lix|lics|liks|liz").containsMatchIn(command) -> "Lix"
+            Regex("luff|lufi|lufy|rufy").containsMatchIn(command) -> "Luffy"
+            Regex("ony|oni|onny").containsMatchIn(command) -> "Ony"
+            else -> return "Qual voz? Home, Lix, Luffy ou Ony?"
+        }
+        voicePrefs.edit().putString("name", name).apply()
+        applyVoice()
+        return "Agora estou usando a voz $name."
     }
 
     private fun flashlight(on: Boolean): String {
