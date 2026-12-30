@@ -17,9 +17,15 @@ class ListenerService : Service(), RecognitionListener {
     private val handler = Handler(Looper.getMainLooper())
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    @Volatile private var speaking = false
     private var awakeUntil = 0L
     private val wake = Regex("(home|rome|hom|roma) ?(robot|robô|robo|roubo)")
+    private val namePrefix = Regex(
+        "^.*(?:chamar|chame|chama|chamo|nome é|nome vai ser|nome será|eu sou|pode ser)(?: de| o| a)?(?: |$)")
+    private val prefs by lazy { getSharedPreferences("names", MODE_PRIVATE) }
     private val listen = Runnable {
+        if (speaking) return@Runnable
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
             .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -34,7 +40,10 @@ class ListenerService : Service(), RecognitionListener {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (recognizer != null) return START_NOT_STICKY
+        if (recognizer != null) {
+            if (ttsReady) greet()
+            return START_NOT_STICKY
+        }
 
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(
@@ -54,17 +63,52 @@ class ListenerService : Service(), RecognitionListener {
             startForeground(1, notification)
         }
 
-        tts = TextToSpeech(this) { tts?.language = Locale("pt", "BR") }
-        tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-            override fun onStart(id: String?) {}
-            override fun onDone(id: String?) = restart(300)
-            @Deprecated("Deprecated in Java")
-            override fun onError(id: String?) = restart(300)
-        })
         recognizer = SpeechRecognizer.createSpeechRecognizer(this)
         recognizer?.setRecognitionListener(this)
-        restart(0)
+        tts = TextToSpeech(this) {
+            handler.post {
+                tts?.language = Locale("pt", "BR")
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(id: String?) {}
+                    override fun onDone(id: String?) = finishedSpeaking()
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(id: String?) = finishedSpeaking()
+                })
+                ttsReady = true
+                greet()
+            }
+        }
         return START_NOT_STICKY
+    }
+
+    private fun greet() {
+        val robot = prefs.getString("robot", null)
+        val owner = prefs.getString("owner", null)
+        when {
+            robot == null -> speak("Olá, eu sou o seu robô pessoal. " +
+                "Primeiramente, como gostaria de me chamar?")
+            owner == null -> speak("E como devo chamar você?")
+            else -> {
+                awakeUntil = SystemClock.elapsedRealtime() + 10000
+                speak("Olá, $owner. Em que posso ajudar?")
+            }
+        }
+    }
+
+    private fun saveName(heard: String) {
+        val name = heard.replace(namePrefix, "").trim()
+            .split(" ").take(3)
+            .joinToString(" ") { word -> word.replaceFirstChar { it.uppercase() } }
+        if (name.isEmpty()) return speak("Não entendi o nome. Pode repetir?")
+
+        if (prefs.getString("robot", null) == null) {
+            prefs.edit().putString("robot", name).apply()
+            speak("Gostei! Agora eu me chamo $name. E como devo chamar você?")
+        } else {
+            prefs.edit().putString("owner", name).apply()
+            val robot = prefs.getString("robot", "")
+            speak("Muito prazer, $name. Quando precisar, é só dizer $robot.")
+        }
     }
 
     private fun restart(delay: Long) {
@@ -72,11 +116,27 @@ class ListenerService : Service(), RecognitionListener {
         handler.postDelayed(listen, delay)
     }
 
+    private fun finishedSpeaking() {
+        speaking = false
+        restart(300)
+    }
+
     override fun onResults(results: Bundle?) {
+        if (speaking) return
         val heard = results
             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
             ?.firstOrNull()?.lowercase() ?: ""
-        val match = wake.find(heard)
+        val robot = prefs.getString("robot", null)
+        val owner = prefs.getString("owner", null)
+
+        // durante a apresentação não precisa chamar o robô
+        if (robot == null || owner == null) {
+            if (heard.isBlank()) return restart(300)
+            return saveName(heard)
+        }
+
+        val byName = Regex("(?<!\\p{L})" + Regex.escape(robot.lowercase()) + "(?!\\p{L})")
+        val match = byName.find(heard) ?: wake.find(heard)
         val now = SystemClock.elapsedRealtime()
         val command = when {
             match != null -> heard.substring(match.range.last + 1).trim()
@@ -91,6 +151,15 @@ class ListenerService : Service(), RecognitionListener {
         val br = Locale("pt", "BR")
         return when {
             command.isEmpty() -> "Estou ouvindo."
+            "mudar nome" in command || "trocar nome" in command ||
+                "mudar os nomes" in command || "trocar os nomes" in command -> {
+                prefs.edit().clear().apply()
+                "Tudo bem. Como gostaria de me chamar?"
+            }
+            "seu nome" in command ->
+                "Meu nome é " + prefs.getString("robot", "") + "."
+            "meu nome" in command ->
+                "Você é " + prefs.getString("owner", "") + "."
             "lanterna" in command ->
                 flashlight(!("deslig" in command || "apag" in command))
             "hora" in command -> "Agora são " + SimpleDateFormat("HH:mm", br).format(Date())
@@ -119,11 +188,15 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     private fun speak(text: String) {
+        speaking = true
+        handler.removeCallbacks(listen)
+        recognizer?.cancel()
         val status = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "resposta")
-        if (status != TextToSpeech.SUCCESS) restart(1000)
+        if (status != TextToSpeech.SUCCESS) finishedSpeaking()
     }
 
     override fun onError(error: Int) {
+        if (speaking) return
         recognizer?.cancel()
         restart(1000)
     }
