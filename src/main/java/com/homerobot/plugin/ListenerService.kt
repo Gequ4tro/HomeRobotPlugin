@@ -126,6 +126,7 @@ class ListenerService : Service(), RecognitionListener {
         restart(300)
     }
 
+    // sem internet, tenta de novo com uma voz do aparelho
     private fun failedSpeaking() {
         handler.post {
             if (offlineOnly) {
@@ -186,6 +187,7 @@ class ListenerService : Service(), RecognitionListener {
         }
     }
 
+    // lê a voz escolhida nas Configurações do app
     private fun readAppVoice() {
         val file = File(filesDir, "config.cfg")
         if (!file.exists()) return
@@ -226,7 +228,6 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     private fun changeVoice(command: String): String {
-        // deixa repetir o comando sem chamar o robô de novo
         awakeUntil = SystemClock.elapsedRealtime() + 15000
         if ("próxima" in command || "outra" in command) {
             val voices = deviceVoices()
@@ -270,7 +271,9 @@ class ListenerService : Service(), RecognitionListener {
         applyVoice()
         handler.removeCallbacks(listen)
         recognizer?.cancel()
-        val status = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "resposta")
+        // sem vírgulas, a voz não faz pausas no meio da frase
+        val spoken = text.replace(",", "")
+        val status = tts?.speak(spoken, TextToSpeech.QUEUE_FLUSH, null, "resposta")
         if (status != TextToSpeech.SUCCESS) finishedSpeaking()
     }
 
