@@ -9,6 +9,8 @@ import android.os.*
 import android.speech.*
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.speech.tts.Voice
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -20,6 +22,8 @@ class ListenerService : Service(), RecognitionListener {
     private var ttsReady = false
     @Volatile private var speaking = false
     private var awakeUntil = 0L
+    private var offlineOnly = false
+    private var lastText = ""
     private val wake = Regex("(home|rome|hom|roma) ?(robot|robô|robo|roubo)")
     private val namePrefix = Regex(
         "^.*(?:chamar|chame|chama|chamo|nome é|nome vai ser|nome será|eu sou|pode ser)(?: de| o| a)?(?: |$)")
@@ -69,12 +73,11 @@ class ListenerService : Service(), RecognitionListener {
         tts = TextToSpeech(this) {
             handler.post {
                 tts?.language = Locale("pt", "BR")
-                applyVoice()
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {}
                     override fun onDone(id: String?) = finishedSpeaking()
                     @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) = finishedSpeaking()
+                    override fun onError(id: String?) = failedSpeaking()
                 })
                 ttsReady = true
                 greet()
@@ -121,6 +124,18 @@ class ListenerService : Service(), RecognitionListener {
     private fun finishedSpeaking() {
         speaking = false
         restart(300)
+    }
+
+    // sem internet, tenta de novo com uma voz do aparelho
+    private fun failedSpeaking() {
+        handler.post {
+            if (offlineOnly) {
+                finishedSpeaking()
+            } else {
+                offlineOnly = true
+                speak(lastText)
+            }
+        }
     }
 
     override fun onResults(results: Bundle?) {
@@ -172,17 +187,31 @@ class ListenerService : Service(), RecognitionListener {
         }
     }
 
+    // lê a voz escolhida nas Configurações do app
+    private fun readAppVoice() {
+        val file = File(filesDir, "config.cfg")
+        if (!file.exists()) return
+        val text = file.readText()
+        val name = Regex("voice_name=\"(\\w+)\"").find(text)?.groupValues?.get(1) ?: return
+        val time = Regex("voice_time=(\\d+)").find(text)?.groupValues?.get(1) ?: return
+        if (time != voicePrefs.getString("time", null)) {
+            voicePrefs.edit().putString("name", name).putString("time", time).apply()
+        }
+    }
+
     private fun applyVoice() {
+        readAppVoice()
         val voices = tts?.voices.orEmpty()
             .filter { it.locale.language == "pt" && it.locale.country == "BR" &&
-                !it.isNetworkConnectionRequired && "notInstalled" !in it.features }
-            .sortedBy { it.name }
+                "notInstalled" !in it.features &&
+                !(offlineOnly && it.isNetworkConnectionRequired) }
+            .sortedWith(compareByDescending<Voice> { it.quality }.thenBy { it.name })
         // voz do aparelho, tom e velocidade
         val (index, pitch, rate) = when (voicePrefs.getString("name", "Home")) {
-            "Lix" -> Triple(1, 0.75f, 0.95f)
-            "Luffy" -> Triple(2, 1.45f, 1.12f)
+            "Lix" -> Triple(1, 0.92f, 0.97f)
+            "Luffy" -> Triple(2, 1.15f, 1.08f)
             "Ony" -> Triple(3, 1.0f, 1.0f)
-            else -> Triple(0, 1.25f, 0.92f)
+            else -> Triple(0, 1.08f, 0.98f)
         }
         if (voices.isNotEmpty()) tts?.voice = voices[index % voices.size]
         tts?.setPitch(pitch)
@@ -190,7 +219,6 @@ class ListenerService : Service(), RecognitionListener {
     }
 
     private fun changeVoice(command: String): String {
-        // inclui formas parecidas que o microfone pode entender
         val name = when {
             Regex("home|rome|padrão").containsMatchIn(command) -> "Home"
             Regex("lix|lics|liks|liz").containsMatchIn(command) -> "Lix"
@@ -199,7 +227,6 @@ class ListenerService : Service(), RecognitionListener {
             else -> return "Qual voz? Home, Lix, Luffy ou Ony?"
         }
         voicePrefs.edit().putString("name", name).apply()
-        applyVoice()
         return "Agora estou usando a voz $name."
     }
 
@@ -223,6 +250,8 @@ class ListenerService : Service(), RecognitionListener {
 
     private fun speak(text: String) {
         speaking = true
+        lastText = text
+        applyVoice()
         handler.removeCallbacks(listen)
         recognizer?.cancel()
         val status = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "resposta")
